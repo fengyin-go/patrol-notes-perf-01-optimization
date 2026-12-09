@@ -1,5 +1,6 @@
 import type { EntryRow } from '@/data/types'
 import { listRows } from '@/data/local-store'
+import { attributeCheckin, buildRouteIndex, routeKeyFor } from './route-progress'
 
 export const MODULE = 'route'
 export const ENTITY = '巡检路线'
@@ -31,14 +32,15 @@ export function domainSnapshot(rows: EntryRow[]) {
   }
 }
 
-// ── 跨模块：路线签到点 ──
+// ── 跨模块：路线签到点（按完整路线编码/名称精确归属，同前缀不串号） ──
 export async function getRouteCheckpoints(routeId: number): Promise<{ route: EntryRow | null; checkpoints: EntryRow[] }> {
   const routes = await listRows('route')
   const checkins = await listRows('checkin')
   const route = routes.find(r => Number(r.id) === routeId)
   if (!route) return { route: null, checkpoints: [] }
-  const routeName = String(route['路线名称'] ?? '')
-  return { route, checkpoints: checkins.filter(c => String(c['签到位点'] ?? '').includes(routeName.slice(0, 2))) }
+  const index = buildRouteIndex(routes)
+  const key = routeKeyFor(route, index)
+  return { route, checkpoints: checkins.filter(c => attributeCheckin(c, index).routeKey === key) }
 }
 
 // ── 跨模块：路线关联设备 ──

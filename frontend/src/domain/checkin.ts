@@ -1,5 +1,6 @@
 import type { EntryRow } from '@/data/types'
-import { listRows, saveRows } from '@/data/local-store'
+import { listRows } from '@/data/local-store'
+import { attributeCheckin, buildRouteIndex } from './route-progress'
 
 export const MODULE = 'checkin'
 export const ENTITY = '签到记录'
@@ -31,18 +32,14 @@ export function domainSnapshot(rows: EntryRow[]) {
   }
 }
 
-// ── 跨模块：签到关联路线 ──
+// ── 跨模块：签到关联路线（按实际路线编号/完整名称，同前缀不串号） ──
 export async function getCheckinRoute(checkinId: number): Promise<EntryRow | null> {
   const checkins = await listRows('checkin')
   const checkin = checkins.find(r => Number(r.id) === checkinId)
   if (!checkin) return null
-  const location = String(checkin['签到位点'] ?? '')
   const routes = await listRows('route')
-  return routes.find(r => {
-    const start = String(r['起始点位'] ?? '')
-    const end = String(r['终点点位'] ?? '')
-    return location.includes(start.slice(0, 2)) || location.includes(end.slice(0, 2))
-  }) ?? null
+  const index = buildRouteIndex(routes)
+  return attributeCheckin(checkin, index).route ?? null
 }
 
 // ── 跨模块：签到统计 ──

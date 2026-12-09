@@ -1,7 +1,17 @@
 import { MODULE_BY_KEY } from '@/data/modules'
 import { allRows, listRows, resetRows, saveRows, enqueueOffline, allRowsSync } from '@/data/local-store'
-import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult, PatrolProgress } from '@/data/types'
+import type { AcceptanceRow, ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult, PatrolProgress } from '@/data/types'
 import { domainFor } from '@/domain'
+import {
+  buildDashboardSnapshot,
+  buildRouteDetail,
+  buildRouteIndex,
+  attributeCheckin,
+  routeKeyFor,
+  type DashboardSnapshot,
+} from '@/domain/route-progress'
+import { ACCEPTANCE_MODULE, reconcileCheckinAfterConfirm } from '@/domain/acceptance'
+import { buildOverview } from '@/domain/overview'
 
 // 会写进数据的「往回走」动作
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
@@ -32,9 +42,13 @@ export async function createEntry(key: string, values: Record<string, string>): 
 
   const rows = await listRows(key)
   const id = Math.max(0, ...rows.map(r => Number(r.id) || 0)) + 1
+  const extraValues = Object.fromEntries(
+    Object.entries(values).filter(([field, value]) => !meta.fields.includes(field) && String(value ?? '').trim() !== ''),
+  )
   const entry: EntryRow = {
     id,
     ...Object.fromEntries(meta.fields.map(f => [f, values[f]?.trim() ?? ''])),
+    ...extraValues,
     status: meta.statuses[0],
     pending: true,
     abnormal: false,
@@ -71,6 +85,10 @@ export async function runAction(key: string, id: number, action: string): Promis
   const next = [...rows]
   next[index] = updated
   await saveRows(key, next)
+  // 签到确认到达后，按路线本班验收快照核对处置（计入本班 / 原路线待复核）
+  if (key === 'checkin' && target === '已确认') {
+    await reconcileCheckinAfterConfirm(Number(rows[index].id))
+  }
   return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」` }
 }
 
@@ -82,9 +100,13 @@ export function createEntrySync(key: string, values: Record<string, string>): Ac
   const all = allRowsSync()
   const rows = all[key] ?? []
   const id = Math.max(0, ...rows.map(r => Number(r.id) || 0)) + 1
+  const extraValues = Object.fromEntries(
+    Object.entries(values).filter(([field, value]) => !meta.fields.includes(field) && String(value ?? '').trim() !== ''),
+  )
   const entry: EntryRow = {
     id,
     ...Object.fromEntries(meta.fields.map(f => [f, values[f]?.trim() ?? ''])),
+    ...extraValues,
     status: meta.statuses[0],
     pending: true,
     abnormal: false,
@@ -164,17 +186,7 @@ export function downloadEntries(key: string, filters: Record<string, string> = {
 // ── 概览 ──
 export function loadOverview(): OverviewResult {
   const all = allRowsSync()
-  const modules = [...MODULE_BY_KEY.values()].map(meta => {
-    const entries = all[meta.key] ?? []
-    return { name: meta.name, created: entries.length, pending: entries.filter(r => r.pending).length, abnormal: entries.filter(r => r.abnormal).length }
-  })
-  const cards = [
-    { label: '业务模块', value: modules.length },
-    { label: '登记总量', value: modules.reduce((s, m) => s + m.created, 0) },
-    { label: '待处理', value: modules.reduce((s, m) => s + m.pending, 0) },
-    { label: '异常量', value: modules.reduce((s, m) => s + m.abnormal, 0) },
-  ]
-  return { cards, modules }
+  return buildOverview(all)
 }
 
 // ── 离线操作（入队 + 本地即时执行） ──
@@ -243,27 +255,38 @@ export async function detectReadingAnomalies(readingId: number): Promise<ActionR
   return { ok: true, message: '读数正常，无需告警' }
 }
 
-/** 3. checkin → route: 签到完成更新路线进度 */
+/** 3. checkin → route: 按真实路线编号/完整名称归属后计算路线进度（单遍索引，不再两字前缀匹配） */
 export async function getRouteProgress(routeId: number): Promise<PatrolProgress> {
-  const routes = await listRows('route')
-  const checkins = await listRows('checkin')
-  const route = routes.find(r => Number(r.id) === routeId)
-  if (!route) return { routeKey: '', routeName: '', totalCheckpoints: 0, completedCheckpoints: 0, totalReadings: 0, abnormalReadings: 0, defectsFound: 0, photosTaken: 0, completionPercent: 0 }
+  const all = await allRows()
+  const acceptances = (all[ACCEPTANCE_MODULE] ?? []) as AcceptanceRow[]
+  const snapshot = buildDashboardSnapshot(all, acceptances)
+  const row = snapshot.progressList.find(p => p.routeId === routeId)
+  if (!row) {
+    return { routeKey: '', routeName: '', totalCheckpoints: 0, completedCheckpoints: 0, totalReadings: 0, abnormalReadings: 0, defectsFound: 0, photosTaken: 0, completionPercent: 0 }
+  }
+  const { checkinIds: _checkinIds, confirmedIds: _confirmedIds, pendingIds: _pendingIds, ...progress } = row
+  return progress
+}
 
-  const routeName = String(route['路线名称'] ?? '')
-  const matchedCheckins = checkins.filter(c => String(c['签到位点'] ?? '').includes(routeName.slice(0, 2)))
-  const totalCheckpoints = Math.max(matchedCheckins.length, 1)
-  const completedCheckpoints = matchedCheckins.filter(c => c.status === '已确认').length
-  const readings = await listRows('reading')
-  const totalReadings = readings.length
-  const abnormalReadings = readings.filter(r => r.abnormal).length
-  const defects = await listRows('defect')
-  const defectsFound = defects.length
-  const photos = await listRows('photo')
-  const photosTaken = photos.filter(p => p.status === '已确认').length
-  const completionPercent = Math.round((completedCheckpoints / totalCheckpoints) * 100)
+/** 同步版路线进度（首屏快速渲染用，数据来自已记忆化的本地快照） */
+export function getDashboardSnapshotSync(): DashboardSnapshot {
+  const all = allRowsSync()
+  const acceptances = (all[ACCEPTANCE_MODULE] ?? []) as AcceptanceRow[]
+  return buildDashboardSnapshot(all, acceptances)
+}
 
-  return { routeKey: String(routeId), routeName, totalCheckpoints, completedCheckpoints, totalReadings, abnormalReadings, defectsFound, photosTaken, completionPercent }
+/** 看板详情：某条路线及其按原编号归属的签到、验收记录 */
+export async function getRouteDetail(routeKey: string) {
+  const all = await allRows()
+  const acceptances = (all[ACCEPTANCE_MODULE] ?? []) as AcceptanceRow[]
+  return buildRouteDetail(all, routeKey, acceptances)
+}
+
+/** 重新计算并返回完整看板数据（异步权威路径，IndexedDB 优先） */
+export async function getDashboardSnapshot(): Promise<DashboardSnapshot> {
+  const all = await allRows()
+  const acceptances = (all[ACCEPTANCE_MODULE] ?? []) as AcceptanceRow[]
+  return buildDashboardSnapshot(all, acceptances)
 }
 
 /** 4. photo → defect: 照片关联缺陷编号 */
@@ -396,14 +419,16 @@ export async function linkSpareToEquipment(spareId: number, equipmentId: number)
   return { ok: true, message: `备件已关联设备 ${equipCode}` }
 }
 
-/** 9. route → checkin: 路线签到点列表 */
+/** 9. route → checkin: 按真实路线编号/完整名称归属的路线签到点列表（同前缀不串号） */
 export async function getRouteCheckpoints(routeId: number): Promise<{ route: EntryRow | null; checkpoints: EntryRow[] }> {
   const routes = await listRows('route')
   const checkins = await listRows('checkin')
   const route = routes.find(r => Number(r.id) === routeId)
   if (!route) return { route: null, checkpoints: [] }
-  const routeName = String(route['路线名称'] ?? '')
-  return { route, checkpoints: checkins.filter(c => String(c['签到位点'] ?? '').includes(routeName.slice(0, 2))) }
+  const index = buildRouteIndex(routes)
+  const key = routeKeyFor(route, index)
+  const checkpoints = checkins.filter(c => attributeCheckin(c, index).routeKey === key)
+  return { route, checkpoints }
 }
 
 /** 10. bundle ← all: 巡检汇总聚合 */
@@ -437,25 +462,7 @@ export async function aggregateBundle(dateStr: string): Promise<ActionResult> {
   return result
 }
 
-// ── 巡检进度仪表板数据 ──
-export async function getDashboardData(): Promise<{
-  progressList: PatrolProgress[]
-  alerts: EntryRow[]
-  recentDefects: EntryRow[]
-}> {
-  const routes = await listRows('route')
-  const alerts = await listRows('alert')
-  const defects = await listRows('defect')
-
-  const progressList: PatrolProgress[] = []
-  for (const route of routes) {
-    const progress = await getRouteProgress(Number(route.id))
-    if (progress.routeKey) progressList.push(progress)
-  }
-
-  return {
-    progressList,
-    alerts: alerts.filter(a => a.pending),
-    recentDefects: defects.slice(-5),
-  }
+// ── 巡检进度仪表板数据（单遍索引聚合，900 路线 / 24000 签到线性完成） ──
+export async function getDashboardData(): Promise<DashboardSnapshot> {
+  return getDashboardSnapshot()
 }
